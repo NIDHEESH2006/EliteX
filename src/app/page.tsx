@@ -1,283 +1,476 @@
 "use client";
 
-import { useState, useEffect, useRef } from 'react';
-import dynamic from 'next/dynamic';
-import { 
-  Shield, Search, X, Radio, Tv, Plus, Minus, 
-  Navigation, Eye, EyeOff, User, Lock,
-  Wind, Thermometer, Droplets, Gauge, Activity, RefreshCw, AlertTriangle,
-  Volume2, VolumeX, Music
-} from 'lucide-react';
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import dynamic from "next/dynamic";
+import {
+  Shield, Search, RefreshCw, Volume2, VolumeX, Video, VideoOff,
+  Thermometer, Wind, Droplets, Gauge, Eye, Sunrise, Sunset,
+  Activity, MapPin, X, Flame, CloudRain,
+} from "lucide-react";
 
-const Globe = dynamic(() => import('react-globe.gl'), { 
+const Globe = dynamic(() => import("react-globe.gl"), {
   ssr: false,
-  loading: () => <div className="h-screen flex items-center justify-center text-emerald-500 font-mono animate-pulse uppercase tracking-[0.5em]">Establishing Orbital Link...</div>
+  loading: () => (
+    <div className="h-full w-full flex items-center justify-center text-emerald-500 font-mono animate-pulse uppercase tracking-[0.5em] text-xs">
+      Establishing Orbital Link...
+    </div>
+  ),
 });
 
-const INITIAL_ZONES = [
+type Zone = { lat: number; lng: number; city: string; type: string };
+
+type WeatherInfo = {
+  city: string;
+  lat: number;
+  lng: number;
+  temp: number;
+  feels: number;
+  wind: number;
+  humidity: number;
+  pressure: number;
+  vis: number;
+  desc: string;
+  sunrise: number;
+  sunset: number;
+  aqi?: number;
+};
+
+const INITIAL_ZONES: Zone[] = [
   { lat: 25.27, lng: 55.29, city: "Dubai", type: "HEAT_ANOMALY" },
-  { lat: 40.71, lng: -74.00, city: "New York", type: "FLOOD_RISK" },
+  { lat: 40.71, lng: -74.0, city: "New York", type: "FLOOD_RISK" },
   { lat: 19.07, lng: 72.87, city: "Mumbai", type: "STORM_SYNC" },
   { lat: 35.67, lng: 139.65, city: "Tokyo", type: "SEISMIC_GRID" },
-  { lat: 28.61, lng: 77.20, city: "Delhi", type: "AIR_QUALITY" }
+  { lat: 28.61, lng: 77.2, city: "Delhi", type: "AIR_QUALITY" },
 ];
 
 const VIDEOS = ["QaWWdg5qrdg", "KNUKou0gFxE", "9yOfV6Eh464", "tN5v5eiL2zY", "M7lc1UVf-VE"];
+const AUDIO_ID = "5gO0xpY_Y3E";
+const AQI_LABELS = ["", "Good", "Fair", "Moderate", "Poor", "Very Poor"];
+const AQI_COLORS = ["", "text-emerald-400", "text-lime-400", "text-yellow-400", "text-orange-400", "text-red-400"];
+const REFRESH_MS = 5 * 60 * 1000;
 
-export default function Home() {
+const API_KEY =
+  process.env.NEXT_PUBLIC_OPENWEATHER_KEY || "73a55a8803d65934551e3d5552156b1d";
+
+async function fetchWeather(lat: number, lng: number, city?: string): Promise<WeatherInfo> {
+  const [wRes, aRes] = await Promise.all([
+    fetch(`https://api.openweathermap.org/data/2.5/weather?lat=${lat}&lon=${lng}&appid=${API_KEY}&units=metric`),
+    fetch(`https://api.openweathermap.org/data/2.5/air_pollution?lat=${lat}&lon=${lng}&appid=${API_KEY}`),
+  ]);
+  if (!wRes.ok) throw new Error("weather failed");
+  const w = await wRes.json();
+  let aqi: number | undefined;
+  try {
+    if (aRes.ok) aqi = (await aRes.json()).list?.[0]?.main?.aqi;
+  } catch {}
+  return {
+    city: city ?? w.name,
+    lat,
+    lng,
+    temp: Math.round(w.main.temp),
+    feels: Math.round(w.main.feels_like),
+    wind: w.wind.speed,
+    humidity: w.main.humidity,
+    pressure: w.main.pressure,
+    vis: w.visibility / 1000,
+    desc: w.weather?.[0]?.description ?? "n/a",
+    sunrise: w.sys.sunrise * 1000,
+    sunset: w.sys.sunset * 1000,
+    aqi,
+  };
+}
+
+const fmtTime = (ms: number) =>
+  new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+export default function Dashboard() {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const globeRef = useRef<any>(null);
-  const playerRef = useRef<any>(null); // Ref for YouTube Player
-  const [details, setDetails] = useState<any>(null);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [isAuthenticated, setIsAuthenticated] = useState(false);
-  const [showPass, setShowPass] = useState(false);
-  const [activeZones, setActiveZones] = useState<any[]>(INITIAL_ZONES);
-  
-  // Auth & Audio States
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
-  const [authError, setAuthError] = useState(false);
-  const [isMuted, setIsMuted] = useState(true);
+  const audioRef = useRef<HTMLIFrameElement>(null);
+  const globeBox = useRef<HTMLDivElement>(null);
 
-  const API_KEY = "73a55a8803d65934551e3d5552156b1d";
+  const [zones, setZones] = useState<Zone[]>(INITIAL_ZONES);
+  const [weather, setWeather] = useState<Record<string, WeatherInfo>>({});
+  const [selected, setSelected] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [searchError, setSearchError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [lastUpdate, setLastUpdate] = useState<Date | null>(null);
+  const [isMuted, setIsMuted] = useState(true);
+  const [showCams, setShowCams] = useState(false);
+  const [size, setSize] = useState({ w: 800, h: 600 });
+
+  // Keep the globe sized to its container
+  useEffect(() => {
+    const el = globeBox.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() =>
+      setSize({ w: el.clientWidth, h: el.clientHeight })
+    );
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Load weather for all zones
+  const loadAll = useCallback(async (list: Zone[]) => {
+    setLoading(true);
+    const results = await Promise.allSettled(
+      list.map((z) => fetchWeather(z.lat, z.lng, z.city))
+    );
+    setWeather((prev) => {
+      const next = { ...prev };
+      results.forEach((r, i) => {
+        if (r.status === "fulfilled") next[list[i].city] = r.value;
+      });
+      return next;
+    });
+    setLastUpdate(new Date());
+    setLoading(false);
+  }, []);
 
   useEffect(() => {
-    if (isAuthenticated && globeRef.current) {
-      globeRef.current.controls().autoRotate = true;
-      globeRef.current.controls().autoRotateSpeed = 0.5;
-    }
-  }, [isAuthenticated]);
+    loadAll(zones);
+    const id = setInterval(() => loadAll(zones), REFRESH_MS);
+    return () => clearInterval(id);
+  }, [zones, loadAll]);
 
-  // Handle YouTube Background Music
-  const toggleAudio = () => {
-    if (playerRef.current) {
-      if (isMuted) {
-        playerRef.current.contentWindow.postMessage('{"event":"command","func":"playVideo","args":""}', '*');
-        playerRef.current.contentWindow.postMessage('{"event":"command","func":"unMute","args":""}', '*');
-        setIsMuted(false);
-      } else {
-        playerRef.current.contentWindow.postMessage('{"event":"command","func":"pauseVideo","args":""}', '*');
-        setIsMuted(true);
-      }
+  const onGlobeReady = () => {
+    const c = globeRef.current?.controls();
+    if (c) {
+      c.autoRotate = true;
+      c.autoRotateSpeed = 0.5;
     }
+    globeRef.current?.pointOfView({ altitude: 2.2 }, 0);
   };
 
-  const handleLogin = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (username === "ELITE" && password === "1234") {
-      setIsAuthenticated(true);
-      setAuthError(false);
-    } else {
-      setAuthError(true);
-      setTimeout(() => setAuthError(false), 1000);
-    }
-  };
-
-  const triggerAlert = async (zone: any) => {
-    globeRef.current.pointOfView({ lat: zone.lat, lng: zone.lng, altitude: 0.6 }, 1400);
-    try {
-      const res = await fetch(`https://api.openweathermap.org/data/2.5/weather?lat=${zone.lat}&lon=${zone.lng}&appid=${API_KEY}&units=metric`);
-      const data = await res.json();
-      setDetails({
-        city: zone.city, temp: Math.round(data.main.temp),
-        wind: data.wind.speed, humidity: data.main.humidity,
-        press: data.main.pressure, vis: data.visibility / 1000,
-        lat: zone.lat, lng: zone.lng
-      });
-    } catch (e) { console.error("Signal Lost"); }
+  const focusZone = (z: Zone) => {
+    setSelected(z.city);
+    const c = globeRef.current?.controls();
+    if (c) c.autoRotate = false;
+    globeRef.current?.pointOfView({ lat: z.lat, lng: z.lng, altitude: 0.9 }, 1200);
   };
 
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!searchQuery) return;
+    const q = query.trim();
+    if (!q) return;
+    setSearchError("");
     try {
-      const res = await fetch(`https://api.openweathermap.org/data/2.5/weather?q=${searchQuery}&appid=${API_KEY}&units=metric`);
+      const res = await fetch(
+        `https://api.openweathermap.org/data/2.5/weather?q=${encodeURIComponent(q)}&appid=${API_KEY}&units=metric`
+      );
       const data = await res.json();
-      if (data.cod === 200) {
-        const target = { lat: data.coord.lat, lng: data.coord.lon, city: data.name, type: "SEARCH_TARGET" };
-        setActiveZones([target]); 
-        triggerAlert(target);
-        setSearchQuery("");
-      }
-    } catch (e) { alert("COORDINATES NOT RECOGNIZED"); }
+      if (data.cod !== 200) throw new Error("not found");
+      const zone: Zone = {
+        lat: data.coord.lat,
+        lng: data.coord.lon,
+        city: data.name,
+        type: "SEARCH_TARGET",
+      };
+      setZones((prev) => (prev.some((z) => z.city === zone.city) ? prev : [...prev, zone]));
+      setQuery("");
+      setTimeout(() => focusZone(zone), 400);
+    } catch {
+      setSearchError("Location not found");
+      setTimeout(() => setSearchError(""), 2500);
+    }
   };
 
   const resetGrid = () => {
-    setActiveZones(INITIAL_ZONES);
-    setDetails(null);
-    globeRef.current.pointOfView({ altitude: 2.2 }, 1500);
+    setZones(INITIAL_ZONES);
+    setSelected(null);
+    const c = globeRef.current?.controls();
+    if (c) c.autoRotate = true;
+    globeRef.current?.pointOfView({ altitude: 2.2 }, 1200);
   };
 
-  if (!isAuthenticated) {
-    return (
-      <div className="h-screen w-full bg-[#020617] flex items-center justify-center font-mono relative overflow-hidden">
-        <div className="absolute inset-0 opacity-10 pointer-events-none" style={{ backgroundImage: 'radial-gradient(#10b981 1px, transparent 1px)', backgroundSize: '40px 40px' }} />
-        <form onSubmit={handleLogin} className={`w-full max-w-md p-10 bg-slate-950/80 backdrop-blur-xl border ${authError ? 'border-red-500 animate-shake' : 'border-emerald-500/20'} rounded-[3rem] shadow-2xl z-50`}>
-          <div className="text-center">
-            <Shield className={`${authError ? 'text-red-500' : 'text-emerald-500'} mx-auto mb-6 ${!authError && 'animate-pulse'}`} size={48} />
-            <h2 className="text-xl font-black text-white uppercase tracking-[0.3em] mb-2">Secure Uplink</h2>
-            <p className="text-[10px] text-slate-500 mb-8 uppercase tracking-widest">Awaiting Authorization...</p>
-          </div>
-          <div className="space-y-4">
-            <input required type="text" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="OPERATOR_ID" className="w-full bg-black/50 border border-white/10 rounded-2xl py-4 px-6 text-xs text-white outline-none focus:border-emerald-500 uppercase" />
-            <div className="relative">
-              <input required type={showPass ? "text" : "password"} value={password} onChange={(e) => setPassword(e.target.value)} placeholder="ACCESS_KEY" className="w-full bg-black/50 border border-white/10 rounded-2xl py-4 px-6 text-xs text-white outline-none focus:border-emerald-500" />
-              <button type="button" onClick={() => setShowPass(!showPass)} className="absolute right-4 top-4 text-slate-500">{showPass ? <EyeOff size={18}/> : <Eye size={18}/>}</button>
-            </div>
-            <button type="submit" className="w-full bg-emerald-500 text-slate-950 font-black py-5 rounded-2xl text-[10px] uppercase tracking-[0.4em] hover:bg-emerald-400">Establish Connection</button>
-          </div>
-        </form>
-      </div>
-    );
-  }
+  const removeZone = (city: string) => {
+    setZones((prev) => prev.filter((z) => z.city !== city));
+    if (selected === city) setSelected(null);
+  };
+
+  const toggleAudio = () => {
+    const win = audioRef.current?.contentWindow;
+    if (!win) return;
+    const cmd = (func: string) =>
+      win.postMessage(JSON.stringify({ event: "command", func, args: "" }), "*");
+    if (isMuted) {
+      cmd("unMute");
+      cmd("playVideo");
+    } else {
+      cmd("pauseVideo");
+    }
+    setIsMuted(!isMuted);
+  };
+
+  // Summary stats
+  const stats = useMemo(() => {
+    const list = zones.map((z) => weather[z.city]).filter(Boolean) as WeatherInfo[];
+    if (!list.length) return null;
+    const avg = Math.round(list.reduce((s, w) => s + w.temp, 0) / list.length);
+    const hottest = list.reduce((a, b) => (b.temp > a.temp ? b : a));
+    const windiest = list.reduce((a, b) => (b.wind > a.wind ? b : a));
+    const wettest = list.reduce((a, b) => (b.humidity > a.humidity ? b : a));
+    return { avg, hottest, windiest, wettest };
+  }, [zones, weather]);
+
+  const current = selected ? weather[selected] : null;
+
+  const points = zones.map((z) => ({ ...z, isSel: z.city === selected }));
 
   return (
     <main className="h-screen bg-black text-slate-300 font-mono flex flex-col overflow-hidden">
-      
-      {/* HIDDEN TACTICAL AUDIO PLAYER (YouTube k39oVsZqyDQ) */}
+      {/* Hidden audio player */}
       <iframe
-        ref={playerRef}
-        className="hidden"
-        src="https://youtu.be/5gO0xpY_Y3E?si=y6wNlEy15gtmcr-t"
+        ref={audioRef}
+        title="audio"
+        className="absolute w-px h-px opacity-0 pointer-events-none"
         allow="autoplay"
+        src={`https://www.youtube.com/embed/${AUDIO_ID}?enablejsapi=1&loop=1&playlist=${AUDIO_ID}`}
       />
 
-      <nav className="z-[100] h-20 flex items-center justify-between px-10 border-b border-white/5 bg-black/80 backdrop-blur-xl">
-        <div className="flex items-center gap-4">
-          <Shield className="text-emerald-500" size={24} />
-          <h1 className="text-xs font-black uppercase tracking-[0.5em]">Elite X Monitor <span className="text-[8px] bg-emerald-500/10 px-2 py-1 rounded ml-2 text-emerald-400">OP: {username}</span></h1>
+      {/* NAV */}
+      <nav className="z-50 h-16 shrink-0 flex items-center justify-between gap-6 px-6 border-b border-white/5 bg-black/80 backdrop-blur-xl">
+        <div className="flex items-center gap-3 shrink-0">
+          <Shield className="text-emerald-500" size={22} />
+          <h1 className="text-xs font-black uppercase tracking-[0.4em] text-white">
+            Elite X Monitor
+          </h1>
+          <span className="hidden md:inline-flex items-center gap-1.5 text-[9px] text-emerald-400 bg-emerald-500/10 px-2 py-1 rounded">
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" /> LIVE
+          </span>
         </div>
-        
-        <form onSubmit={handleSearch} className="relative w-full max-w-lg">
-          <input type="text" value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} placeholder="SEARCH PLANETARY GRID..." className="w-full bg-white/[0.05] border border-white/10 rounded-full py-3 px-12 text-[10px] uppercase tracking-widest outline-none focus:border-emerald-500 transition-all" />
-          <Search className="absolute left-4 top-3 text-slate-500" size={16} />
+
+        <form onSubmit={handleSearch} className="relative w-full max-w-md">
+          <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-500" size={14} />
+          <input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search any city..."
+            className="w-full bg-white/[0.05] border border-white/10 rounded-full py-2.5 pl-10 pr-4 text-[11px] uppercase tracking-widest outline-none focus:border-emerald-500 transition-all"
+          />
+          {searchError && (
+            <span className="absolute -bottom-5 left-4 text-[9px] text-red-400 uppercase">
+              {searchError}
+            </span>
+          )}
         </form>
 
-        <div className="flex gap-4 items-center">
-          {/* AUDIO CONTROLLER */}
-          <button 
-            onClick={toggleAudio} 
-            className={`flex items-center gap-2 px-4 py-2 rounded-xl border transition-all text-[10px] font-black uppercase tracking-widest ${!isMuted ? 'bg-emerald-500/20 border-emerald-500 text-emerald-500 animate-pulse' : 'bg-white/5 border-white/10 text-slate-500'}`}
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            onClick={() => setShowCams((v) => !v)}
+            className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-[10px] font-black uppercase tracking-widest transition-all ${
+              showCams ? "bg-emerald-500/20 border-emerald-500 text-emerald-400" : "bg-white/5 border-white/10 text-slate-500"
+            }`}
           >
-            {!isMuted ? <Volume2 size={14}/> : <VolumeX size={14}/>} 
-            {!isMuted ? 'Uplink Live' : 'Uplink Muted'}
+            {showCams ? <Video size={14} /> : <VideoOff size={14} />}
+            <span className="hidden lg:inline">Cams</span>
           </button>
-
-          <button onClick={resetGrid} className="px-4 py-2 bg-emerald-500/10 text-emerald-500 rounded-xl border border-emerald-500/20 hover:bg-emerald-500 hover:text-black transition-all text-[10px] font-black uppercase tracking-widest"><RefreshCw size={14}/></button>
-          <button onClick={() => { setIsAuthenticated(false); setUsername(""); setPassword(""); setIsMuted(true); }} className="p-2 bg-red-500/10 text-red-500 rounded-lg border border-red-500/20 hover:bg-red-500 hover:text-white"><X size={18}/></button>
+          <button
+            onClick={toggleAudio}
+            className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-[10px] font-black uppercase tracking-widest transition-all ${
+              !isMuted ? "bg-emerald-500/20 border-emerald-500 text-emerald-400" : "bg-white/5 border-white/10 text-slate-500"
+            }`}
+          >
+            {!isMuted ? <Volume2 size={14} /> : <VolumeX size={14} />}
+            <span className="hidden lg:inline">{!isMuted ? "Audio on" : "Audio off"}</span>
+          </button>
+          <button
+            onClick={() => loadAll(zones)}
+            title="Refresh data"
+            className="p-2.5 bg-emerald-500/10 text-emerald-500 rounded-xl border border-emerald-500/20 hover:bg-emerald-500 hover:text-black transition-all"
+          >
+            <RefreshCw size={14} className={loading ? "animate-spin" : ""} />
+          </button>
         </div>
       </nav>
 
-      <div className="flex-1 flex overflow-hidden relative">
-        <aside className="w-[300px] flex flex-col border-r border-white/5 bg-black/40 backdrop-blur-md z-50">
-          <div className="p-8 border-b border-white/5 text-[10px] font-black text-emerald-500 uppercase tracking-widest flex items-center gap-3">
-            <Music size={16} className={!isMuted ? 'animate-spin' : ''} /> Operation Audio
+      {/* STATS BAR */}
+      <section className="shrink-0 grid grid-cols-2 lg:grid-cols-4 gap-3 px-6 py-3 border-b border-white/5 bg-black/60">
+        <StatCard icon={<Activity size={16} />} label="Zones monitored" value={String(zones.length)} sub={lastUpdate ? `Updated ${lastUpdate.toLocaleTimeString()}` : "Loading..."} />
+        <StatCard icon={<Thermometer size={16} />} label="Average temp" value={stats ? `${stats.avg}°C` : "--"} sub="Across all zones" />
+        <StatCard icon={<Flame size={16} />} label="Hottest" value={stats ? `${stats.hottest.temp}°C` : "--"} sub={stats?.hottest.city ?? ""} />
+        <StatCard icon={<Wind size={16} />} label="Windiest" value={stats ? `${stats.windiest.wind} m/s` : "--"} sub={stats?.windiest.city ?? ""} />
+      </section>
+
+      <div className="flex-1 flex overflow-hidden min-h-0">
+        {/* LEFT: ZONE LIST */}
+        <aside className="hidden md:flex w-[280px] shrink-0 flex-col border-r border-white/5 bg-black/40">
+          <div className="px-5 py-4 border-b border-white/5 flex items-center justify-between">
+            <span className="text-[10px] font-black text-emerald-500 uppercase tracking-widest flex items-center gap-2">
+              <MapPin size={14} /> Active Zones
+            </span>
+            <button onClick={resetGrid} className="text-[9px] text-slate-500 hover:text-emerald-400 uppercase tracking-widest">
+              Reset
+            </button>
           </div>
-          <div className="p-6 text-[10px] text-slate-500 leading-relaxed uppercase tracking-tighter">
-            Target audio synced: "k39oVsZqyDQ". Background frequency loop active for mission immersion.
-          </div>
-          <div className="flex-1 overflow-y-auto p-4 space-y-2 custom-scrollbar">
-            {activeZones.map((z, i) => (
-              <button key={i} onClick={() => triggerAlert(z)} className="w-full text-left p-5 rounded-2xl bg-white/[0.02] border border-white/5 hover:border-emerald-500/40 transition-all group">
-                <div className="text-sm font-black text-white group-hover:text-emerald-400 uppercase">{z.city}</div>
-                <div className="text-[8px] text-slate-600 mt-1 uppercase">{z.type}</div>
-              </button>
-            ))}
+          <div className="flex-1 overflow-y-auto p-3 space-y-2">
+            {zones.map((z) => {
+              const w = weather[z.city];
+              const active = z.city === selected;
+              return (
+                <div
+                  key={z.city}
+                  onClick={() => focusZone(z)}
+                  className={`group relative cursor-pointer p-4 rounded-2xl border transition-all ${
+                    active ? "bg-emerald-500/10 border-emerald-500/50" : "bg-white/[0.02] border-white/5 hover:border-emerald-500/30"
+                  }`}
+                >
+                  <div className="flex items-start justify-between">
+                    <div>
+                      <div className={`text-sm font-black uppercase ${active ? "text-emerald-400" : "text-white"}`}>{z.city}</div>
+                      <div className="text-[8px] text-slate-600 mt-1 uppercase">{z.type}</div>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-lg font-black text-white">{w ? `${w.temp}°` : "--"}</div>
+                      <div className="text-[8px] text-slate-500 uppercase capitalize">{w?.desc ?? ""}</div>
+                    </div>
+                  </div>
+                  {z.type === "SEARCH_TARGET" && (
+                    <button
+                      onClick={(e) => { e.stopPropagation(); removeZone(z.city); }}
+                      className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 text-slate-500 hover:text-red-400"
+                      title="Remove"
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </aside>
 
-        <div className="flex-1 relative flex items-center justify-center">
-          <div className="absolute inset-0 bg-radial-vignette pointer-events-none z-10" />
-          <Globe
-            ref={globeRef}
-            globeImageUrl="//unpkg.com/three-globe/example/img/earth-night.jpg"
-            backgroundColor="rgba(0,0,0,0)"
-            htmlElementsData={activeZones}
-            htmlElement={(d: any) => {
-              const el = document.createElement('div');
-              const isSelected = details?.city === d.city;
-              el.innerHTML = `
-                <div class="pointer-wrapper">
-                  <div class="radar-ripple"></div>
-                  <div class="bouncing-pin">
-                    <svg viewBox="0 0 24 24" width="38" height="38" fill="#10b981" stroke="black" stroke-width="1.5">
-                      <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path>
-                      <circle cx="12" cy="10" r="3" fill="black"></circle>
-                    </svg>
-                  </div>
-                  ${isSelected ? `
-                    <div class="globe-popup-card">
-                      <div class="scan-bar"></div>
-                      <div class="card-content">
-                        <div class="card-head"><span class="city">${d.city.toUpperCase()}</span></div>
-                        <div class="card-grid">
-                          <div class="grid-item"><span>TEMP</span><p>${details.temp}°C</p></div>
-                          <div class="grid-item"><span>WIND</span><p>${details.wind}m/s</p></div>
-                          <div class="grid-item"><span>HUMD</span><p>${details.humidity}%</p></div>
-                          <div class="grid-item"><span>VISB</span><p>${details.vis}km</p></div>
-                        </div>
-                      </div>
-                    </div>
-                  ` : `<div class="mini-label">${d.city.toUpperCase()}</div>`}
-                </div>
-              `;
-              el.onclick = () => triggerAlert(d);
-              return el;
-            }}
-          />
+        {/* CENTER: GLOBE */}
+        <div className="flex-1 relative min-w-0 flex flex-col">
+          <div ref={globeBox} className="flex-1 relative min-h-0">
+            <div className="absolute inset-0 pointer-events-none z-10" style={{ background: "radial-gradient(circle, transparent 35%, black 100%)" }} />
+            <Globe
+              ref={globeRef}
+              width={size.w}
+              height={size.h}
+              onGlobeReady={onGlobeReady}
+              globeImageUrl="//unpkg.com/three-globe/example/img/earth-night.jpg"
+              backgroundColor="rgba(0,0,0,0)"
+              pointsData={points}
+              pointLat="lat"
+              pointLng="lng"
+              pointAltitude={(d: object) => ((d as { isSel: boolean }).isSel ? 0.12 : 0.04)}
+              pointRadius={(d: object) => ((d as { isSel: boolean }).isSel ? 0.7 : 0.45)}
+              pointColor={(d: object) => ((d as { isSel: boolean }).isSel ? "#34d399" : "#10b981")}
+              onPointClick={(d: object) => focusZone(d as Zone)}
+              ringsData={points.filter((p) => p.isSel)}
+              ringLat="lat"
+              ringLng="lng"
+              ringColor={() => "#10b981"}
+              ringMaxRadius={5}
+              ringPropagationSpeed={2}
+              ringRepeatPeriod={1200}
+              labelsData={points}
+              labelLat="lat"
+              labelLng="lng"
+              labelText="city"
+              labelSize={1.1}
+              labelDotRadius={0}
+              labelColor={() => "rgba(255,255,255,0.85)"}
+              labelAltitude={0.06}
+              onLabelClick={(d: object) => focusZone(d as Zone)}
+            />
+          </div>
 
-          <div className="absolute bottom-6 left-0 right-0 h-48 z-[60] group/video-container">
-            <div className="absolute inset-y-0 left-0 w-48 bg-gradient-to-r from-black via-black/80 to-transparent z-20 pointer-events-none" />
-            <div className="absolute inset-y-0 right-0 w-48 bg-gradient-to-l from-black via-black/80 to-transparent z-20 pointer-events-none" />
-            
-            <div className="overflow-x-auto flex h-full items-center px-10 custom-scrollbar-h scroll-smooth pointer-events-auto">
-              <div className="flex animate-infinite-scroll hover:pause-scroll gap-6 w-max">
-                {[...VIDEOS, ...VIDEOS, ...VIDEOS, ...VIDEOS].map((id, idx) => (
-                  <div key={idx} className="w-72 aspect-video bg-slate-900 rounded-3xl overflow-hidden border border-white/10 relative shrink-0 transition-all duration-500 hover:scale-105 hover:border-emerald-500">
-                    <iframe src={`https://www.youtube.com/embed/${id}?autoplay=1&mute=1&controls=0&loop=1&playlist=${id}`} 
-                      className="w-full h-full opacity-40 grayscale group-hover/video-container:opacity-50 hover:!opacity-100 hover:!grayscale-0 transition-all duration-700 pointer-events-none" 
-                    />
-                    <div className="absolute bottom-3 left-4 text-[8px] font-black text-emerald-500/80 bg-black/60 px-2 py-1 rounded">CAM_${idx % 5}</div>
+          {/* CAMERA STRIP (optional) */}
+          {showCams && (
+            <div className="shrink-0 h-36 border-t border-white/5 bg-black/70 overflow-x-auto flex gap-3 p-3">
+              {VIDEOS.map((id, i) => (
+                <div key={id} className="relative h-full aspect-video shrink-0 rounded-xl overflow-hidden border border-white/10">
+                  <iframe
+                    title={`cam-${i}`}
+                    src={`https://www.youtube.com/embed/${id}?autoplay=1&mute=1&controls=0&loop=1&playlist=${id}`}
+                    className="w-full h-full pointer-events-none opacity-70"
+                  />
+                  <span className="absolute bottom-2 left-2 text-[8px] font-black text-emerald-400 bg-black/60 px-2 py-0.5 rounded">
+                    CAM_{i + 1}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* RIGHT: DETAIL PANEL */}
+        <aside className="hidden lg:flex w-[300px] shrink-0 flex-col border-l border-white/5 bg-black/40">
+          <div className="px-5 py-4 border-b border-white/5 text-[10px] font-black text-emerald-500 uppercase tracking-widest">
+            Zone Intel
+          </div>
+          {current ? (
+            <div className="flex-1 overflow-y-auto p-5 space-y-5">
+              <div>
+                <h2 className="text-2xl font-black text-white uppercase">{current.city}</h2>
+                <p className="text-[10px] text-slate-500 uppercase capitalize mt-1">{current.desc}</p>
+                <div className="mt-4 flex items-end gap-3">
+                  <span className="text-5xl font-black text-white">{current.temp}°</span>
+                  <span className="text-[10px] text-slate-500 uppercase pb-2">Feels {current.feels}°C</span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <Metric icon={<Wind size={14} />} label="Wind" value={`${current.wind} m/s`} />
+                <Metric icon={<Droplets size={14} />} label="Humidity" value={`${current.humidity}%`} />
+                <Metric icon={<Gauge size={14} />} label="Pressure" value={`${current.pressure} hPa`} />
+                <Metric icon={<Eye size={14} />} label="Visibility" value={`${current.vis} km`} />
+                <Metric icon={<Sunrise size={14} />} label="Sunrise" value={fmtTime(current.sunrise)} />
+                <Metric icon={<Sunset size={14} />} label="Sunset" value={fmtTime(current.sunset)} />
+              </div>
+
+              <div className="rounded-2xl border border-white/5 bg-white/[0.02] p-4">
+                <div className="text-[9px] text-slate-500 uppercase tracking-widest flex items-center gap-2">
+                  <CloudRain size={12} /> Air Quality
+                </div>
+                {current.aqi ? (
+                  <div className={`mt-2 text-lg font-black ${AQI_COLORS[current.aqi]}`}>
+                    {AQI_LABELS[current.aqi]} <span className="text-[10px] text-slate-500">({current.aqi}/5)</span>
                   </div>
-                ))}
+                ) : (
+                  <div className="mt-2 text-sm text-slate-600">No data</div>
+                )}
+              </div>
+
+              <div className="text-[9px] text-slate-600 uppercase">
+                {current.lat.toFixed(2)}°, {current.lng.toFixed(2)}°
               </div>
             </div>
-          </div>
-        </div>
+          ) : (
+            <div className="flex-1 flex items-center justify-center p-8 text-center text-[10px] text-slate-600 uppercase tracking-widest leading-relaxed">
+              Select a zone from the list or click a pin on the globe to see live conditions.
+            </div>
+          )}
+        </aside>
       </div>
-
-      <style jsx global>{`
-        /* PIN & UI ANIMATIONS */
-        .pointer-wrapper { position: relative; display: flex; align-items: center; justify-content: center; width: 150px; height: 150px; cursor: pointer; }
-        .bouncing-pin { z-index: 10; filter: drop-shadow(0 0 15px #10b981); animation: pinBounce 1.5s infinite ease-in-out; }
-        .radar-ripple { position: absolute; width: 60px; height: 60px; border-radius: 50%; border: 2px solid #10b981; opacity: 0; animation: radarExpand 3s infinite; }
-        
-        .globe-popup-card {
-          position: absolute; left: 50px; top: -50px; width: 180px; background: rgba(0,0,0,0.95);
-          border: 1px solid rgba(16, 185, 129, 0.5); border-radius: 12px; padding: 12px;
-          backdrop-blur: 15px; animation: cardFade 0.4s ease-out forwards;
-        }
-        .scan-bar { position: absolute; width: 100%; height: 1px; background: #10b981; top: 0; left: 0; animation: scanMove 2.5s linear infinite; }
-        .card-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 5px; }
-        .grid-item span { font-size: 7px; color: #475569; display: block; font-weight: 800; }
-        .grid-item p { font-size: 11px; font-weight: 900; color: #10b981; }
-        .city { font-size: 13px; font-weight: 900; color: #fff; margin-bottom: 5px; display: block; letter-spacing: 0.1em; }
-
-        /* VIDEO SCROLL */
-        @keyframes scroll { from { transform: translateX(0); } to { transform: translateX(calc(-100% / 4)); } }
-        .animate-infinite-scroll { animation: scroll 60s linear infinite; }
-        .pause-scroll:hover { animation-play-state: paused; }
-        
-        .bg-radial-vignette { background: radial-gradient(circle, transparent 30%, black 100%); }
-
-        @keyframes pinBounce { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-15px); } }
-        @keyframes radarExpand { 0% { transform: scale(0.1); opacity: 1; } 100% { transform: scale(2.2); opacity: 0; } }
-        @keyframes cardFade { from { transform: scale(0.85); opacity: 0; } to { transform: scale(1); opacity: 1; } }
-        @keyframes scanMove { 0% { top: 0; } 100% { top: 100%; } }
-
-        .custom-scrollbar-h::-webkit-scrollbar { height: 6px; }
-        .custom-scrollbar-h::-webkit-scrollbar-thumb { background: rgba(16, 185, 129, 0.2); border-radius: 10px; }
-      `}</style>
     </main>
+  );
+}
+
+function StatCard({ icon, label, value, sub }: { icon: React.ReactNode; label: string; value: string; sub: string }) {
+  return (
+    <div className="rounded-2xl border border-white/5 bg-white/[0.02] px-4 py-3">
+      <div className="flex items-center gap-2 text-[9px] text-slate-500 uppercase tracking-widest">
+        <span className="text-emerald-500">{icon}</span>
+        {label}
+      </div>
+      <div className="mt-1 text-xl font-black text-white">{value}</div>
+      <div className="text-[9px] text-slate-600 uppercase truncate">{sub}</div>
+    </div>
+  );
+}
+
+function Metric({ icon, label, value }: { icon: React.ReactNode; label: string; value: string }) {
+  return (
+    <div className="rounded-xl border border-white/5 bg-white/[0.02] p-3">
+      <div className="flex items-center gap-1.5 text-[9px] text-slate-500 uppercase tracking-widest">
+        <span className="text-emerald-500">{icon}</span>
+        {label}
+      </div>
+      <div className="mt-1 text-sm font-black text-white">{value}</div>
+    </div>
   );
 }
